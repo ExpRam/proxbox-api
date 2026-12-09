@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 from datetime import datetime
 
 from proxbox_api.logger import logger
@@ -72,6 +73,86 @@ def _host_address(ip_addr: str) -> str:
     return ip_addr.split("/", 1)[0]
 
 
+FHRP_GROUP_OBJECT_TYPE = "ipam.fhrpgroup"
+SHARED_IP_ROLES = frozenset({"anycast", "vip", "vrrp", "hsrp", "glbp", "carp"})
+
+SharedIpOwners = dict[str, frozenset[tuple[object, int | None]]]
+
+
+def normalized_host(address: object) -> str:
+    host = _host_address(str(address or "").strip()).split("%", 1)[0]
+    try:
+        return ipaddress.ip_address(host).compressed
+    except ValueError:
+        return host
+
+
+def _record_role(record: object) -> str | None:
+    role = _record_field(record, "role")
+    if isinstance(role, dict):
+        role = role.get("value")
+    return str(role) if role else None
+
+
+def is_shared_ip_record(record: object) -> bool:
+    if _relation_id_or_none(_record_field(record, "vrf")) is not None:
+        return False
+    return (
+        _record_field(record, "assigned_object_type") == FHRP_GROUP_OBJECT_TYPE
+        or _record_role(record) in SHARED_IP_ROLES
+    )
+
+
+async def load_shared_ip_owners(nb) -> SharedIpOwners:
+    owners: dict[str, set[tuple[object, int | None]]] = {}
+    try:
+        for query in (
+            {"assigned_object_type": FHRP_GROUP_OBJECT_TYPE},
+            {"role": sorted(SHARED_IP_ROLES)},
+        ):
+            for record in await rest_list_async(nb, "/api/ipam/ip-addresses/", query=query):
+                address = _record_field(record, "address")
+                if not address or not is_shared_ip_record(record):
+                    continue
+                owners.setdefault(normalized_host(address), set()).add(
+                    (
+                        _record_field(record, "assigned_object_type"),
+                        _relation_id_or_none(_record_field(record, "assigned_object_id")),
+                    )
+                )
+    except Exception as exc:
+        logger.warning("Could not load shared (FHRP/VIP) addresses from NetBox: %s", exc)
+        return {}
+    return {host: frozenset(items) for host, items in owners.items()}
+
+
+def is_foreign_shared_ip(
+    shared_owners: SharedIpOwners,
+    address: object,
+    assigned_object_type: str,
+    interface_id: object,
+) -> bool:
+    owners = shared_owners.get(normalized_host(address))
+    if not owners:
+        return False
+    return (assigned_object_type, _relation_id_or_none(interface_id)) not in owners
+
+
+def _skip_shared_ip(existing: list | None, ip_addr: str, interface_name: str) -> bool:
+    shared_record = next((record for record in existing or [] if is_shared_ip_record(record)), None)
+    if shared_record is None:
+        return False
+    logger.debug(
+        "Skipping IP %s on interface %s: NetBox models it as a shared address "
+        "(assigned to %s, role %s)",
+        ip_addr,
+        interface_name,
+        _record_field(shared_record, "assigned_object_type"),
+        _record_role(shared_record),
+    )
+    return True
+
+
 async def _reconcile_interface_ip(
     nb,
     *,
@@ -132,6 +213,9 @@ async def _reconcile_interface_ip(
             break
         if adoptable_record is None and assigned_type in (None, "") and assigned_id is None:
             adoptable_record = record
+
+    if own_record is None and _skip_shared_ip(existing, ip_addr, interface_name):
+        return None
 
     target = own_record or adoptable_record
     # The address (host and prefix length) is Proxmox-owned identity, not an

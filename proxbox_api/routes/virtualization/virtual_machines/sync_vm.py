@@ -6360,6 +6360,7 @@ class _VMIPAddressSyncContext:
     endpoint_id_by_cluster: dict[str, int]
     semaphore: asyncio.Semaphore
     set_primary_ip: Callable[..., Awaitable[object]]
+    shared_ip_owners: dict = field(default_factory=dict)
     all_ip_payloads: list[dict] = field(default_factory=list)
     all_ip_info: dict = field(default_factory=dict)
     vms_with_first_ips: list[dict] = field(default_factory=list)
@@ -6650,6 +6651,7 @@ def _append_vm_ip_payloads(
     first_ips: list[dict],
     ip_info: dict,
 ) -> None:
+    from proxbox_api.services.sync.ip_ownership import is_foreign_shared_ip
     from proxbox_api.services.sync.network import build_vm_interface_ip_payload
 
     for interface_ip in all_ips_for_iface:
@@ -6664,6 +6666,19 @@ def _append_vm_ip_payloads(
             ignore_ipv6_link_local=context.ignore_ipv6_link_local_addresses,
         )
         if payload is None:
+            continue
+        if is_foreign_shared_ip(
+            context.shared_ip_owners,
+            payload["address"],
+            "virtualization.vminterface",
+            interface_id,
+        ):
+            logger.debug(
+                "Skipping IP %s on VM %s interface %s: NetBox models it as a shared address",
+                payload["address"],
+                source.vm_name,
+                resolved_name,
+            )
             continue
         ip_payloads.append(payload)
         addr_is_ipv6 = ":" in interface_ip
@@ -7187,6 +7202,7 @@ async def create_only_vm_ip_addresses(
     Returns:
         List of synced IP address records.
     """
+    from proxbox_api.services.sync.ip_ownership import load_shared_ip_owners
     from proxbox_api.services.sync.vm_network import set_primary_ip
 
     nb = netbox_session
@@ -7234,6 +7250,7 @@ async def create_only_vm_ip_addresses(
         endpoint_id_by_cluster=_endpoint_id_by_cluster_names(pxs, cluster_status),
         semaphore=asyncio.Semaphore(resolve_vm_sync_concurrency()),
         set_primary_ip=set_primary_ip,
+        shared_ip_owners=await load_shared_ip_owners(nb),
     )
 
     await _collect_vm_ip_payloads(context)
