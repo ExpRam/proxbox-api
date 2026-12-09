@@ -194,6 +194,7 @@ from proxbox_api.services.sync.vm_helpers import (
     build_guest_mac_index,
     extract_vm_disk_aggregate_size,
     merged_guest_iface_from_mac_index,
+    normalized_mac,
     parse_proxmox_net_configs,
     parse_selected_netbox_vm_ids,
     preferred_primary_ip_order,
@@ -5727,10 +5728,100 @@ def _vm_interface_metadata(
     return payload, info
 
 
+def _vm_interface_record_mac(interface: object) -> str:
+    mac = interface.get("mac_address")
+    if not mac:
+        primary = interface.get("primary_mac_address")
+        if isinstance(primary, dict):
+            mac = primary.get("mac_address")
+    return normalized_mac(mac)
+
+
+async def _load_legacy_vm_interfaces_by_mac(
+    context: _VMInterfaceSyncContext,
+    source: _VMInterfaceSource,
+) -> tuple[set[str], dict[str, object]]:
+    vm_id = source.netbox_vm.get("id")
+    if context.normalized_interface_strategy != "legacy_rename" or not vm_id:
+        return set(), {}
+    try:
+        records = await rest_list_async(
+            context.nb,
+            "/api/virtualization/interfaces/",
+            query={"virtual_machine_id": vm_id, "limit": 500},
+        )
+    except Exception as exc:
+        logger.warning(
+            "Failed to load existing interfaces of VM %s for MAC matching: %s",
+            source.vm_name,
+            exc,
+        )
+        return set(), {}
+    names: set[str] = set()
+    by_mac: dict[str, object] = {}
+    for record in records or []:
+        names.add(normalize_vm_interface_name(str(record.get("name") or "").strip()))
+        mac = _vm_interface_record_mac(record)
+        if mac:
+            by_mac.setdefault(mac, record)
+    return names, by_mac
+
+
+async def _reuse_vm_interface_by_mac(
+    context: _VMInterfaceSyncContext,
+    source: _VMInterfaceSource,
+    existing_names: set[str],
+    existing_by_mac: dict[str, object],
+    *,
+    resolved_name: str,
+    interface_mac: object,
+    agent_named: bool,
+) -> str:
+    if not existing_by_mac or not interface_mac or resolved_name in existing_names:
+        return resolved_name
+    existing = existing_by_mac.get(normalized_mac(interface_mac))
+    if existing is None:
+        return resolved_name
+    existing_name = normalize_vm_interface_name(
+        str(existing.get("name") or "").strip(),
+        fallback=resolved_name,
+        vm_name=source.vm_name,
+    )
+    if not agent_named:
+        return existing_name
+    try:
+        await rest_patch_async(
+            context.nb,
+            "/api/virtualization/interfaces/",
+            int(existing.get("id")),
+            {"name": resolved_name},
+        )
+    except Exception as exc:
+        logger.warning(
+            "Failed to rename VM interface %s to %s on VM %s: %s",
+            existing_name,
+            resolved_name,
+            source.vm_name,
+            exc,
+        )
+        return existing_name
+    logger.info(
+        "Renamed VM interface %s to %s on VM %s (matched by MAC %s)",
+        existing_name,
+        resolved_name,
+        source.vm_name,
+        interface_mac,
+    )
+    existing_names.discard(existing_name)
+    existing_names.add(resolved_name)
+    return resolved_name
+
+
 async def _build_vm_interface_payloads(
     context: _VMInterfaceSyncContext,
     source: _VMInterfaceSource,
 ) -> tuple[list[dict], dict[str, dict]]:
+    existing_names, existing_by_mac = await _load_legacy_vm_interfaces_by_mac(context, source)
     guest_by_name = {
         str(interface.get("name", "")).strip().lower(): interface
         for interface in source.guest_agent_interfaces
@@ -5759,10 +5850,20 @@ async def _build_vm_interface_payloads(
                 and guest_iface
             ):
                 resolved_name = str(guest_iface.get("name") or "").strip() or resolved_name
+            agent_named = resolved_name != config_name
             resolved_name = normalize_vm_interface_name(
                 resolved_name,
                 fallback=config_name,
                 vm_name=source.vm_name,
+            )
+            resolved_name = await _reuse_vm_interface_by_mac(
+                context,
+                source,
+                existing_names,
+                existing_by_mac,
+                resolved_name=resolved_name,
+                interface_mac=interface_mac,
+                agent_named=agent_named,
             )
             await _emit_vm_interface_start(context, resolved_name, source.vm_name)
             try:
@@ -6490,7 +6591,7 @@ async def _resolve_vm_ip_source(
 async def _load_vm_ip_interface_ids(
     context: _VMIPAddressSyncContext,
     netbox_vm: dict,
-) -> dict[str, object]:
+) -> tuple[dict[str, object], dict[str, object]]:
     from proxbox_api.netbox_rest import rest_list_async
 
     vm_interfaces = await rest_list_async(
@@ -6499,11 +6600,15 @@ async def _load_vm_ip_interface_ids(
         query={"virtual_machine_id": netbox_vm.get("id"), "limit": 500},
     )
     interface_name_to_id = {}
+    interface_mac_to_id = {}
     for interface in vm_interfaces or []:
         raw_name = str(interface.get("name") or "").strip()
         normalized_name = normalize_vm_interface_name(raw_name)
         interface_name_to_id[normalized_name] = interface.get("id")
-    return interface_name_to_id
+        mac = _vm_interface_record_mac(interface)
+        if mac:
+            interface_mac_to_id.setdefault(mac, interface.get("id"))
+    return interface_name_to_id, interface_mac_to_id
 
 
 def _match_vm_ip_guest_interface(
@@ -6814,7 +6919,9 @@ async def _collect_vm_ip_networks(
     source: _VMIPAddressSource,
 ) -> tuple[list[dict], list[dict], dict]:
     vm_networks = _parse_vm_networks(source.vm_config)
-    interface_name_to_id = await _load_vm_ip_interface_ids(context, source.netbox_vm)
+    interface_name_to_id, interface_mac_to_id = await _load_vm_ip_interface_ids(
+        context, source.netbox_vm
+    )
     ip_payloads: list[dict] = []
     first_ips: list[dict] = []
     ip_info: dict = {}
@@ -6837,6 +6944,12 @@ async def _collect_vm_ip_networks(
                 guest_iface=guest_iface,
             )
             interface_id = interface_name_to_id.get(resolved_name)
+            if (
+                not interface_id
+                and interface_mac
+                and context.normalized_interface_strategy == "legacy_rename"
+            ):
+                interface_id = interface_mac_to_id.get(normalized_mac(interface_mac))
             if not interface_id:
                 missing_interface_count += 1
                 logger.warning(
